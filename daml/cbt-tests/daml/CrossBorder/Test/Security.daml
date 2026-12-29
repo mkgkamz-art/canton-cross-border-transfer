@@ -204,6 +204,18 @@ test_unlisted_token_is_refused = do
     valuations = []
     originatorFacts = confirmed
 
+-- | 수취 사업자가 혼자 서명한 가짜 종료 기록은 만들 수 없다.
+test_forged_closing_record_is_refused : Script ()
+test_forged_closing_record_is_refused = do
+  env <- setup
+  Some corridor <- queryContractId env.origin env.corridorCid
+  mustFailWith "Template precondition violated: ClosedTransfer" env.dest $ createCmd ClosedTransfer with
+    corridor = corridor.terms
+    transfer = transferOf env
+    assessments = []
+    reason = Expired
+    attestedBy = [env.dest]
+
 -- | 공개 범위표를 코드로 고정한다.
 test_visibility_matches_the_table : Script ()
 test_visibility_matches_the_table = do

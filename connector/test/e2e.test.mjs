@@ -114,6 +114,20 @@ describe('connector against a real Canton node', () => {
     assert.equal(await balance(config.originator), start)
   })
 
+  test('records and allocations made by others are ignored', async () => {
+    const { requestId } = await service.create(transfer('forged'))
+    const real = await service.find(requestId)
+    const forged = (corridor, attestedBy) => ledger.create(config.beneficiary, CORE + 'ClosedTransfer', {
+      corridor, transfer: real.argument.transfer, assessments: [], reason: { tag: 'Expired', value: {} }, attestedBy,
+    })
+    // 우리 협약을 사칭한 기록은 원장이 거부한다
+    await assert.rejects(forged(config.corridor, [config.beneficiary]), /ledger request failed/)
+    // 역할을 뒤집어 자기가 송금 사업자라고 적은 기록은 원장에 남지만 연결기가 무시한다
+    await forged({ ...config.corridor, originator: config.beneficiary, beneficiary: config.originator }, [config.beneficiary])
+    assert.equal((await service.get(requestId)).state, 'SUBMITTED')
+    assert.ok(!(await service.reports()).some((r) => r.requestId === requestId))
+  })
+
   test('cancel works before settlement and never pretends afterwards', async () => {
     await api('POST', '/v1/transfers', transfer('cancel'))
     const body = { idempotencyKey: 'cancel' }

@@ -166,9 +166,10 @@ export function reportsToCsv(reports) {
   ]
   const rows = reports.map((r) => [
     ...columns.map((c) => r[c]),
+    r.attestedBy.join(' | '),
     r.assessments.map((a) => `${a.jurisdiction}:${a.rulePack}:${a.outcome}`).join(' | '),
   ])
-  return csv([[...columns, 'assessments'], ...rows])
+  return csv([[...columns, 'attestedBy', 'assessments'], ...rows])
 }
 
 /**

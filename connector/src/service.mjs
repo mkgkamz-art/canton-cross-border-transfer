@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 송금 사업자 쪽 업무. 수취 사업자의 승인은 여기서 대신하지 않는다.
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { RequestError, decimalToAtomic, parseCreate, reasonOf, stateOf, toReport } from './model.mjs'
 
 export const CORE = '#cbt-core:CrossBorder.Transfer:'
@@ -17,7 +18,7 @@ const DEADLINE = {
 }
 
 export class TransferService {
-  /** config: { originator, admin, corridorCid, assets, stepMs? } stepMs는 단계별 기한 간격이다 */
+  /** config: { originator, admin, corridorCid, corridor, assets, stepMs? } stepMs는 단계별 기한 간격이다 */
   constructor(ledger, config) {
     this.ledger = ledger
     this.config = config
@@ -37,7 +38,10 @@ export class TransferService {
   }
 
   async all() {
-    return this.ledger.active(this.config.originator, STAGES.map((s) => CORE + s))
+    const rows = await this.ledger.active(this.config.originator, STAGES.map((s) => CORE + s))
+    // 남이 만든 계약도 우리를 관찰자로 적으면 조회된다. 우리가 서명한, 우리 협약의 건만 쓴다.
+    return rows.filter((c) => c.signatories.includes(this.config.originator)
+      && isDeepStrictEqual(c.argument.corridor, this.config.corridor))
   }
 
   async find(requestId) {
@@ -177,41 +181,28 @@ export class TransferService {
       toReport(c, await this.ledger.updateIdAt(this.config.originator, c.offset))))
   }
 
+  /** 요청 ID만 같은 다른 예약을 집지 않도록 명세 전체와 발행자 서명을 비교한다. */
   async findAllocation(requestId) {
+    const found = await this.find(requestId)
+    if (!found) return null
+    const expected = allocationFor(found.argument)
     const rows = await this.ledger.active(this.config.originator, [TOKEN + 'TokenAllocation'])
-    return rows.find((c) => c.argument.allocation.settlement.settlementRef.id === requestId)?.contractId ?? null
+    return rows.find((c) => c.signatories.includes(expected.transferLeg.instrumentId.admin)
+      && isDeepStrictEqual(withoutNulls(c.argument.allocation), withoutNulls(expected)))?.contractId ?? null
   }
 
   // 시험용 토큰 전용. 실제 토큰은 발행자의 레지스트리 API에서 factory와 context를 받아야 한다.
   async allocate(found) {
     const { originator, admin } = this.config
-    const { transfer, corridor } = found.argument
+    const { transfer } = found.argument
     const [rules] = await this.ledger.active(admin, [TOKEN + 'TokenRules'], { blobs: true })
     const holdings = (await this.ledger.active(originator, [TOKEN + 'Token']))
       .filter((h) => h.argument.holding.owner === originator
         && h.argument.holding.instrumentId.id === transfer.instrumentId.id
         && h.argument.holding.instrumentId.admin === transfer.instrumentId.admin)
-    const meta = { values: {} }
     await this.ledger.exercise(originator, FACTORY, rules.contractId, 'AllocationFactory_Allocate', {
       expectedAdmin: admin,
-      allocation: {
-        settlement: {
-          executor: corridor.originator,
-          settlementRef: { id: transfer.requestId, cid: null },
-          requestedAt: transfer.requestedAt,
-          allocateBefore: transfer.allocateBefore,
-          settleBefore: transfer.settleBefore,
-          meta,
-        },
-        transferLegId: 'cross-border-transfer',
-        transferLeg: {
-          sender: corridor.originator,
-          receiver: corridor.beneficiary,
-          amount: transfer.amount,
-          instrumentId: transfer.instrumentId,
-          meta,
-        },
-      },
+      allocation: allocationFor(found.argument),
       requestedAt: transfer.requestedAt,
       inputHoldingCids: holdings.map((h) => h.contractId),
       extraArgs: NO_EXTRA,
@@ -224,6 +215,32 @@ export class TransferService {
       }],
     })
     return this.findAllocation(transfer.requestId)
+  }
+}
+
+/** 원장은 비어 있는 선택 항목을 응답에서 뺀다. 비교할 때만 null을 없앤다. */
+const withoutNulls = (value) => JSON.parse(JSON.stringify(value, (_, v) => (v === null ? undefined : v)))
+
+/** Daml의 allocationSpecification과 같은 내용 */
+export function allocationFor({ transfer, corridor }) {
+  const meta = { values: {} }
+  return {
+    settlement: {
+      executor: corridor.originator,
+      settlementRef: { id: transfer.requestId, cid: null },
+      requestedAt: transfer.requestedAt,
+      allocateBefore: transfer.allocateBefore,
+      settleBefore: transfer.settleBefore,
+      meta,
+    },
+    transferLegId: 'cross-border-transfer',
+    transferLeg: {
+      sender: corridor.originator,
+      receiver: corridor.beneficiary,
+      amount: transfer.amount,
+      instrumentId: transfer.instrumentId,
+      meta,
+    },
   }
 }
 

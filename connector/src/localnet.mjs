@@ -72,11 +72,13 @@ export async function bootstrap(ledger, { balance = '1000.0' } = {}) {
   const proposal = await ledger.create(originator, CORE + 'CorridorProposal', { terms: corridor })
   const accepted = await ledger.exercise(beneficiary, CORE + 'CorridorProposal',
     proposal.created[0].contractId, 'CorridorProposal_Accept', {})
+  const agreed = accepted.created.find((c) => c.template === 'Corridor')
   return {
     originator,
     beneficiary,
     admin,
-    corridorCid: accepted.created.find((c) => c.template === 'Corridor').contractId,
+    corridorCid: agreed.contractId,
+    corridor: agreed.argument.terms,
     assets: { USDC: { instrumentId, decimals: 6 } },
   }
 }

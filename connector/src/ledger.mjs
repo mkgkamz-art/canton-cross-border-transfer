@@ -118,6 +118,7 @@ function simplify(event) {
     templateId: event.templateId,
     template: event.templateId.split(':').at(-1),
     argument: event.createArgument,
+    signatories: event.signatories,
     createdAt: event.createdAt,
     offset: event.offset,
     blob: event.createdEventBlob,

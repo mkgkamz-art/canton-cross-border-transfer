@@ -278,7 +278,9 @@ template ClosedTransfer
   where
     signatory attestedBy
     observer corridor.originator, corridor.beneficiary
-    ensure not (null attestedBy)
+    -- 송금 사업자의 서명이 없으면 상대가 혼자 가짜 종료 기록을 만들어 보일 수 있다.
+    ensure corridor.originator `elem` attestedBy
+      && all (`elem` [corridor.originator, corridor.beneficiary]) attestedBy
 
 -- 내부 검증 -----------------------------------------------------------------
 
