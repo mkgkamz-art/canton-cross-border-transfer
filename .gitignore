@@ -1,0 +1,4 @@
+.daml/
+.local/
+log/
+node_modules/

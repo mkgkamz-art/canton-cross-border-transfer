@@ -1,0 +1,75 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | 한국 규칙 예시. 시제품이며 법률 자문이 아니다.
+--
+-- 기준값은 코드가 아니라 계약의 설정값이다. 법이 바뀌면 새 버전의 계약을 만든다.
+module CrossBorder.Rules.Korea where
+
+import DA.List (sortOn)
+
+import CrossBorder.Rules.Api
+
+data KoreaParameters = KoreaParameters with
+    travelRuleThresholdKrw : Decimal
+      -- ^ 정보 제공 의무의 원화 기준. 0이면 금액과 무관하게 모든 이전에 적용한다.
+    travelRuleBasis : Text
+    registrationBasis : Text
+    purposesNeedingReview : [PurposeCode]
+      -- ^ 자동으로 통과시키지 않고 판단 불가로 두는 사유.
+  deriving (Eq, Show)
+
+template KoreaRulePack
+  with
+    publisher : Party
+    readers : [Party]
+    packVersion : Text
+    validFrom : Time
+    validUntil : Optional Time
+    parameters : KoreaParameters
+  where
+    signatory publisher
+    observer readers
+    ensure parameters.travelRuleThresholdKrw >= 0.0
+      && optional True (> validFrom) validUntil
+
+    interface instance RulePack for KoreaRulePack where
+      view = RulePackView with
+        publisher
+        jurisdiction = "KR"
+        packId = "KR-CROSS-BORDER"
+        packVersion
+        validFrom
+        validUntil
+      evaluate = evaluateKorea parameters
+
+evaluateKorea : KoreaParameters -> AssessmentInput -> [RuleFinding]
+evaluateKorea p input =
+  let domestic = case input.side of
+        OriginSide -> input.originatorFacts
+        DestinationSide -> input.beneficiaryFacts
+  in
+  [ requireFacts "KR-REGISTRATION" p.registrationBasis [domestic.businessRegistered]
+  , requireFacts "KR-CUSTOMER-ID" "KR customer due diligence" [domestic.customerIdentified]
+  , requireFacts "KR-SANCTIONS" "KR sanctions screening"
+      [input.originatorFacts.sanctionsClear, input.beneficiaryFacts.sanctionsClear]
+  , requireFacts "KR-COUNTERPARTY" "KR counterparty check" [domestic.counterpartyConfirmed]
+  , travelRule p input
+  , RuleFinding with
+      ruleId = "KR-PURPOSE"
+      basis = "KR purpose review policy"
+      outcome = if input.purpose `elem` p.purposesNeedingReview then Indeterminate else Satisfied
+  ]
+
+-- | 기준 금액이 있는데 원화 환산값이 없으면 "의무 없음"이 아니라 판단 불가다.
+travelRule : KoreaParameters -> AssessmentInput -> RuleFinding
+travelRule p input =
+  let delivered = requireFacts "KR-TRAVEL-RULE" p.travelRuleBasis
+        [input.originatorFacts.travelRuleData, input.beneficiaryFacts.travelRuleData]
+      krwValues = [v | v <- input.valuations, v.currency == "KRW"]
+  in if p.travelRuleThresholdKrw == 0.0
+      then delivered
+      else case reverse (sortOn (.value) krwValues) of
+        [] -> delivered with outcome = Indeterminate
+        highest :: _
+          | highest.value >= p.travelRuleThresholdKrw -> delivered
+          | otherwise -> delivered with outcome = Satisfied

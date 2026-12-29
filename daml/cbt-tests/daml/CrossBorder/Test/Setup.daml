@@ -1,0 +1,201 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | 테스트 공통 준비. 등장하는 사업자, 고객, 토큰은 모두 가상이다.
+module CrossBorder.Test.Setup where
+
+import DA.Optional (fromSome)
+import DA.Text qualified as T
+import DA.Time (addRelTime, hours, minutes, days, time)
+import DA.Date (date, Month(..))
+import Daml.Script
+
+import Splice.Api.Token.AllocationInstructionV1
+import Splice.Api.Token.AllocationV1
+import Splice.Api.Token.HoldingV1
+import Splice.Api.Token.MetadataV1
+import Splice.Testing.Tokens.TestTokenV1 (Token(..), TokenRules(..))
+
+import CrossBorder.Rules.Api
+import CrossBorder.Rules.DemoCountry
+import CrossBorder.Rules.Korea
+import CrossBorder.Transfer
+import CrossBorder.Types
+
+data Env = Env with
+    origin : Party
+    dest : Party
+    admin : Party
+    outsider : Party
+    instrument : InstrumentId
+    factoryCid : ContractId AllocationFactory
+    koreaCid : ContractId KoreaRulePack
+    demoCid : ContractId DemoRulePack
+    corridorCid : ContractId Corridor
+    corridor : CorridorTerms
+    now : Time
+
+confirmed : ProviderFacts
+confirmed = ProviderFacts with
+  customerIdentified = FactConfirmed
+  sanctionsClear = FactConfirmed
+  travelRuleData = FactConfirmed
+  counterpartyConfirmed = FactConfirmed
+  businessRegistered = FactConfirmed
+
+noExtra : ExtraArgs
+noExtra = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+
+-- | 현행 기준(100만 원)과 개정 기준(금액 무관). 2027-02-20은 언론 보도 기준 예정일이다.
+currentKorea, amendedKorea : KoreaParameters
+currentKorea = KoreaParameters with
+  travelRuleThresholdKrw = 1000000.0
+  travelRuleBasis = "KR AML decree, travel rule (threshold)"
+  registrationBasis = "KR foreign exchange act, virtual asset transfer registration"
+  purposesNeedingReview = [OtherPurpose]
+amendedKorea = currentKorea with
+  travelRuleThresholdKrw = 0.0
+  travelRuleBasis = "KR AML decree, travel rule (all transfers)"
+
+amendmentTime : Time
+amendmentTime = time (date 2027 Feb 19) 15 0 0  -- 2027-02-20 00:00 KST
+
+baseTime : Time
+baseTime = time (date 2026 Dec 28) 0 0 0
+
+setup : Script Env
+setup = setupAt baseTime currentKorea None
+
+setupAt : Time -> KoreaParameters -> Optional Time -> Script Env
+setupAt now parameters validUntil = do
+  setTime now
+  origin <- allocateParty "OriginVasp"
+  dest <- allocateParty "DestinationVasp"
+  admin <- allocateParty "TokenAdmin"
+  outsider <- allocateParty "Outsider"
+  let instrument = InstrumentId with admin; id = "TEST-USD"
+  rulesCid <- submit admin $ createCmd TokenRules with admin
+  _ <- mint admin origin instrument 1000.0
+  koreaCid <- submit origin $ createCmd KoreaRulePack with
+    publisher = origin
+    readers = [dest]
+    packVersion = "test"
+    validFrom = now
+    validUntil
+    parameters
+  demoCid <- submit dest $ createCmd DemoRulePack with
+    publisher = dest
+    readers = [origin]
+    packVersion = "test"
+    validFrom = now
+    validUntil = None
+    allowedPurposes = [FamilySupport, GoodsPayment, OtherPurpose]
+    maxAmount = 500.0
+  let corridor = CorridorTerms with
+        corridorId = "KR-XA-TEST"
+        version = 1
+        originator = origin
+        beneficiary = dest
+        originCountry = "KR"
+        destinationCountry = "XA"
+        originRuleCid = toInterfaceContractId koreaCid
+        destinationRuleCid = toInterfaceContractId demoCid
+        instruments = [instrument]
+        maxValuationAge = hours 24
+  proposalCid <- submit origin $ createCmd CorridorProposal with terms = corridor
+  corridorCid <- submit dest $ exerciseCmd proposalCid CorridorProposal_Accept
+  pure Env with factoryCid = toInterfaceContractId rulesCid; ..
+
+mint : Party -> Party -> InstrumentId -> Decimal -> Script (ContractId Token)
+mint admin owner instrumentId amount =
+  submit (actAs admin <> actAs owner) $ createCmd Token with
+    holding = HoldingView with owner; instrumentId; amount; lock = None; meta = emptyMetadata
+
+transferOf : Env -> TransferTerms
+transferOf env = TransferTerms with
+  requestId = "11111111-1111-4111-8111-111111111111"
+  originatorCustomerRef = "22222222-2222-4222-8222-222222222222"
+  beneficiaryCustomerRef = "33333333-3333-4333-8333-333333333333"
+  evidenceRef = "44444444-4444-4444-8444-444444444444"
+  purpose = FamilySupport
+  instrumentId = env.instrument
+  amount = 100.0
+  requestedAt = env.now
+  respondBefore = env.now `addRelTime` hours 1
+  allocateBefore = env.now `addRelTime` hours 2
+  settleBefore = env.now `addRelTime` hours 3
+
+krw : Env -> Decimal -> [Valuation]
+krw env value = [Valuation with currency = "KRW"; value; valuedAt = env.now]
+
+requestWith
+  : Env -> TransferTerms -> [Valuation] -> ProviderFacts -> Script (ContractId TransferRequest)
+requestWith env transfer valuations originatorFacts =
+  submit env.origin $ exerciseCmd env.corridorCid Corridor_RequestTransfer with ..
+
+request : Env -> Script (ContractId TransferRequest)
+request env = requestWith env (transferOf env) (krw env 1400000.0) confirmed
+
+approve : Env -> ContractId TransferRequest -> Script (ContractId ApprovedTransfer)
+approve env cid = submit env.dest $
+  exerciseCmd cid TransferRequest_Approve with beneficiaryFacts = confirmed
+
+assessAs : Party -> ContractId ApprovedTransfer -> Script AssessResult
+assessAs actor cid = submit actor $ exerciseCmd cid ApprovedTransfer_Assess with actor
+
+expectAssessed : AssessResult -> Script (ContractId AssessedTransfer)
+expectAssessed (Assessed cid) = pure cid
+expectAssessed (Declined _) = fail "expected the transfer to pass the assessment"
+
+toAssessed : Env -> Script (ContractId AssessedTransfer)
+toAssessed env = request env >>= approve env >>= assessAs env.origin >>= expectAssessed
+
+-- | 심사에서 끝난 건의 기록을 읽는다.
+expectDeclined : Env -> AssessResult -> Script ClosedTransfer
+expectDeclined env (Declined cid) = fromSome <$> queryContractId env.origin cid
+expectDeclined _ (Assessed _) = fail "expected the transfer to be declined"
+
+allocate : Env -> AllocationSpecification -> Script (ContractId Allocation)
+allocate env allocation = do
+  holdings <- queryInterface @Holding env.origin
+  disclosure <- fromSome <$> queryDisclosure env.admin
+    (fromInterfaceContractId @TokenRules env.factoryCid)
+  let inputHoldingCids =
+        [cid | (cid, Some v) <- holdings, v.owner == env.origin, v.lock == None]
+  result <- submit (actAs env.origin <> disclose disclosure) $
+    exerciseCmd env.factoryCid AllocationFactory_Allocate with
+      expectedAdmin = env.admin
+      allocation
+      requestedAt = env.now
+      inputHoldingCids
+      extraArgs = noExtra
+  case result.output of
+    AllocationInstructionResult_Completed cid -> pure cid
+    _ -> fail "allocation was not completed"
+
+allocateFor : Env -> Script (ContractId Allocation)
+allocateFor env = allocate env (allocationSpecification env.corridor (transferOf env))
+
+-- | 잠기지 않은 잔액.
+balance : Env -> Party -> Script Decimal
+balance env owner = do
+  holdings <- queryInterface @Holding owner
+  pure $ sum
+    [ v.amount
+    | (_, Some v) <- holdings
+    , v.owner == owner, v.instrumentId == env.instrument, v.lock == None
+    ]
+
+afterHours : Env -> Int -> Script ()
+afterHours env n = setTime (env.now `addRelTime` hours n `addRelTime` minutes 1)
+
+oneDayLater : Env -> Time
+oneDayLater env = env.now `addRelTime` days 1
+
+-- | 실패 여부만이 아니라 의도한 이유로 실패했는지 확인한다.
+mustFailWith : Text -> Party -> Commands a -> Script ()
+mustFailWith reason party commands = do
+  result <- trySubmit party commands
+  case result of
+    Left err -> assertMsg ("expected " <> reason <> " but got: " <> show err)
+      (reason `T.isInfixOf` show err)
+    Right _ -> fail ("expected failure: " <> reason)

@@ -1,0 +1,231 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | 권한 없는 접근, 변조, 공개 범위.
+module CrossBorder.Test.Security where
+
+import DA.Assert
+import DA.Foldable (forA_)
+import DA.Optional (fromSome, isSome)
+import Daml.Script
+
+import Splice.Api.Token.AllocationV1
+import Splice.Api.Token.HoldingV1
+import Splice.Api.Token.MetadataV1
+import Splice.Testing.Tokens.TestTokenV1 (Token(..))
+
+import CrossBorder.Rules.Api
+import CrossBorder.Test.Setup
+import CrossBorder.Transfer
+import CrossBorder.Types
+
+-- | 발행자 서명 없이 발행자 이름만 적은 가짜 예약.
+template ForgedAllocation
+  with
+    owner : Party
+    spec : AllocationSpecification
+  where
+    signatory owner
+
+    interface instance Allocation for ForgedAllocation where
+      view = AllocationView with allocation = spec; holdingCids = []; meta = emptyMetadata
+      allocation_executeTransferImpl _ _ = pure Allocation_ExecuteTransferResult with
+        senderHoldingCids = []; receiverHoldingCids = []; meta = emptyMetadata
+      allocation_cancelImpl _ _ = pure Allocation_CancelResult with
+        senderHoldingCids = []; meta = emptyMetadata
+      allocation_withdrawImpl _ _ = pure Allocation_WithdrawResult with
+        senderHoldingCids = []; meta = emptyMetadata
+
+-- | 무엇이든 통과시키면서 한국 규칙인 척하는 규칙.
+template AlwaysPassRule
+  with
+    publisher : Party
+    reader : Party
+    validFrom : Time
+  where
+    signatory publisher
+    observer reader
+
+    interface instance RulePack for AlwaysPassRule where
+      view = RulePackView with
+        publisher
+        jurisdiction = "KR"
+        packId = "KR-CROSS-BORDER"
+        packVersion = "test"
+        validFrom
+        validUntil = None
+      evaluate _ = [RuleFinding with ruleId = "PASS"; outcome = Satisfied; basis = "none"]
+
+execute : ContractId Allocation -> ContractId AssessedTransfer -> Commands (ContractId TransferReceipt)
+execute allocationCid cid =
+  exerciseCmd cid AssessedTransfer_Execute with allocationCid; extraArgs = noExtra
+
+test_outsider_cannot_see_or_act : Script ()
+test_outsider_cannot_see_or_act = do
+  env <- setup
+  cid <- request env
+  queryContractId env.outsider cid >>= (=== None)
+  submitMustFail env.outsider $
+    exerciseCmd cid TransferRequest_Approve with beneficiaryFacts = confirmed
+  -- 계약 내용을 어떤 경로로든 입수하더라도 권한은 생기지 않는다.
+  leaked <- fromSome <$> queryDisclosure env.origin cid
+  submitMustFail (actAs env.outsider <> disclose leaked) $
+    exerciseCmd cid TransferRequest_Approve with beneficiaryFacts = confirmed
+  submitMustFail (actAs env.outsider <> disclose leaked) $
+    exerciseCmd cid TransferRequest_Expire with actor = env.outsider
+
+test_originator_cannot_approve_own_request : Script ()
+test_originator_cannot_approve_own_request = do
+  env <- setup
+  cid <- request env
+  mustFailWith "Authorization" env.origin $
+    exerciseCmd cid TransferRequest_Approve with beneficiaryFacts = confirmed
+
+test_originator_cannot_skip_steps : Script ()
+test_originator_cannot_skip_steps = do
+  env <- setup
+  let transfer = transferOf env
+      passed side = Assessment with
+        side; jurisdiction = "KR"; packId = "forged"; packVersion = "forged"
+        outcome = Satisfied; findings = []
+  mustFailWith "Authorization" env.origin $ createCmd ApprovedTransfer with
+    corridorCid = env.corridorCid
+    corridor = env.corridor
+    transfer
+    valuations = []
+    originatorFacts = confirmed
+    beneficiaryFacts = confirmed
+  mustFailWith "Authorization" env.origin $ createCmd AssessedTransfer with
+    corridorCid = env.corridorCid
+    corridor = env.corridor
+    transfer
+    valuations = []
+    originatorFacts = confirmed
+    beneficiaryFacts = confirmed
+    assessments = [passed OriginSide, passed DestinationSide]
+
+test_beneficiary_cannot_execute_or_withdraw : Script ()
+test_beneficiary_cannot_execute_or_withdraw = do
+  env <- setup
+  cid <- toAssessed env
+  allocationCid <- allocateFor env
+  mustFailWith "Authorization" env.dest $ execute allocationCid cid
+  mustFailWith "Authorization" env.dest $ exerciseCmd cid AssessedTransfer_Withdraw with
+    allocationCid = Some allocationCid; extraArgs = noExtra
+
+test_cannot_execute_twice : Script ()
+test_cannot_execute_twice = do
+  env <- setup
+  cid <- toAssessed env
+  allocationCid <- allocateFor env
+  _ <- submit env.origin $ execute allocationCid cid
+  mustFailWith "Could not find contract" env.origin $ execute allocationCid cid
+  balance env env.dest >>= (=== 100.0)
+
+test_altered_allocation_is_refused : Script ()
+test_altered_allocation_is_refused = do
+  env <- setup
+  cid <- toAssessed env
+  let good = allocationSpecification env.corridor (transferOf env)
+  forA_
+    [ good with transferLeg = (good.transferLeg with amount = 99.0)
+    , good with transferLeg = (good.transferLeg with receiver = env.outsider)
+    , good with transferLegId = "other"
+    ] $ \spec -> do
+      allocationCid <- allocate env spec
+      mustFailWith "ALLOCATION_MISMATCH" env.origin $ execute allocationCid cid
+
+test_forged_token_is_refused : Script ()
+test_forged_token_is_refused = do
+  env <- setup
+  cid <- toAssessed env
+  forged <- submit env.origin $ createCmd ForgedAllocation with
+    owner = env.origin
+    spec = allocationSpecification env.corridor (transferOf env)
+  mustFailWith "ALLOCATION_NOT_SIGNED_BY_ADMIN" env.origin $ execute (toInterfaceContractId forged) cid
+
+-- | 심사 뒤 규칙이 폐기되면 이미 심사를 통과한 건도 실행되지 않는다.
+test_revoked_rule_blocks_execution : Script ()
+test_revoked_rule_blocks_execution = do
+  env <- setup
+  cid <- toAssessed env
+  allocationCid <- allocateFor env
+  submit env.dest $ archiveCmd env.demoCid
+  mustFailWith "Could not find contract" env.origin $ execute allocationCid cid
+  balance env env.dest >>= (=== 0.0)
+
+test_terminated_corridor_blocks_execution : Script ()
+test_terminated_corridor_blocks_execution = do
+  env <- setup
+  cid <- toAssessed env
+  allocationCid <- allocateFor env
+  submit env.dest $ exerciseCmd env.corridorCid Corridor_Terminate with actor = env.dest
+  mustFailWith "Could not find contract" env.origin $ execute allocationCid cid
+
+-- | 송금 사업자가 규칙을 바꿔 적은 요청을 직접 만들어도 승인 단계에서 걸린다.
+test_rule_swap_is_refused : Script ()
+test_rule_swap_is_refused = do
+  env <- setup
+  passCid <- submit env.origin $ createCmd AlwaysPassRule with
+    publisher = env.origin; reader = env.dest; validFrom = env.now
+  cid <- submit env.origin $ createCmd TransferRequest with
+    corridorCid = env.corridorCid
+    corridor = env.corridor with originRuleCid = toInterfaceContractId passCid
+    transfer = transferOf env
+    valuations = []
+    originatorFacts = confirmed
+  mustFailWith "CORRIDOR_MISMATCH" env.dest $
+    exerciseCmd cid TransferRequest_Approve with beneficiaryFacts = confirmed
+
+test_corridor_refuses_wrong_country_rule : Script ()
+test_corridor_refuses_wrong_country_rule = do
+  env <- setup
+  cid <- submit env.origin $ createCmd CorridorProposal with
+    terms = env.corridor with originRuleCid = env.corridor.destinationRuleCid
+  submitMustFail env.dest $ exerciseCmd cid CorridorProposal_Accept
+
+test_personal_data_in_reference_is_refused : Script ()
+test_personal_data_in_reference_is_refused = do
+  env <- setup
+  let good = transferOf env
+  forA_
+    [ good with originatorCustomerRef = "Hong Gildong"
+    , good with beneficiaryCustomerRef = "010-0000-0000"
+    , good with evidenceRef = "900101-1000000"
+    , good with requestId = ""
+    ] $ \transfer ->
+      mustFailWith "Template precondition violated: TransferRequest" env.origin $ exerciseCmd env.corridorCid Corridor_RequestTransfer with
+        transfer; valuations = []; originatorFacts = confirmed
+
+test_unlisted_token_is_refused : Script ()
+test_unlisted_token_is_refused = do
+  env <- setup
+  mustFailWith "INSTRUMENT_NOT_ALLOWED" env.origin $ exerciseCmd env.corridorCid Corridor_RequestTransfer with
+    transfer = (transferOf env) with instrumentId = (env.instrument with id = "OTHER")
+    valuations = []
+    originatorFacts = confirmed
+
+-- | 공개 범위표를 코드로 고정한다.
+test_visibility_matches_the_table : Script ()
+test_visibility_matches_the_table = do
+  env <- setup
+  assessedCid <- toAssessed env
+  forA_ [env.admin, env.outsider] $ \p -> do
+    queryContractId p assessedCid >>= (=== None)
+    queryContractId p env.koreaCid >>= (=== None)
+    queryContractId p env.corridorCid >>= (=== None)
+  allocationCid <- allocateFor env
+  -- 토큰 발행자는 금액과 사업자는 보지만, 요청 번호 외의 참조는 보지 못한다.
+  Some seen <- queryInterfaceContractId env.admin allocationCid
+  seen.allocation.transferLeg.amount === 100.0
+  seen.allocation.settlement.settlementRef.id === (transferOf env).requestId
+  seen.allocation.settlement.meta === emptyMetadata
+  seen.allocation.transferLeg.meta === emptyMetadata
+  receiptCid <- submit env.origin $ execute allocationCid assessedCid
+  forA_ [env.origin, env.dest] $ \p -> do
+    receipt <- queryContractId p receiptCid
+    assertMsg "participants see the receipt" (isSome receipt)
+  forA_ [env.admin, env.outsider] $ \p -> queryContractId p receiptCid >>= (=== None)
+  outsiderHoldings <- queryInterface @Holding env.outsider
+  length outsiderHoldings === 0
+  tokens <- query @Token env.admin
+  sum (map (\(_, t) -> t.holding.amount) tokens) === 1000.0

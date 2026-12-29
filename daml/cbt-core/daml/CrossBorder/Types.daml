@@ -1,0 +1,174 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | 업무 계약들이 함께 쓰는 자료형과 심사 함수.
+module CrossBorder.Types where
+
+import DA.List (dedup)
+import DA.Text qualified as T
+import DA.Time (RelTime, addRelTime, isLedgerTimeGE, isLedgerTimeLT)
+
+import Splice.Api.Token.AllocationV1 as Alloc
+import Splice.Api.Token.HoldingV1 (InstrumentId)
+import Splice.Api.Token.MetadataV1 (emptyMetadata)
+
+import CrossBorder.Rules.Api
+
+-- | 두 사업자가 합의한 이전 경로의 조건.
+data CorridorTerms = CorridorTerms with
+    corridorId : Text
+    version : Int
+    originator : Party
+    beneficiary : Party
+    originCountry : Text
+    destinationCountry : Text
+    originRuleCid : ContractId RulePack
+      -- ^ 이름이 아니라 계약 자체를 고정한다. 내용이 같다고 주장하는 다른 규칙으로 바꿀 수 없다.
+    destinationRuleCid : ContractId RulePack
+    instruments : [InstrumentId]
+    maxValuationAge : RelTime
+  deriving (Eq, Show)
+
+validCorridorTerms : CorridorTerms -> Bool
+validCorridorTerms t =
+  t.originator /= t.beneficiary
+    && t.originCountry /= t.destinationCountry
+    && not (null t.instruments)
+    && dedup t.instruments == t.instruments
+    && t.version > 0
+
+-- | 이전 요청의 내용. 만들어진 뒤에는 바뀌지 않는다.
+data TransferTerms = TransferTerms with
+    requestId : Text
+    originatorCustomerRef : Text
+      -- ^ 송금인을 가리키는 건별 무작위 UUID.
+    beneficiaryCustomerRef : Text
+    evidenceRef : Text
+      -- ^ 원장 밖에서 주고받은 자료 묶음의 UUID.
+    purpose : PurposeCode
+    instrumentId : InstrumentId
+    amount : Decimal
+    requestedAt : Time
+    respondBefore : Time
+    allocateBefore : Time
+    settleBefore : Time
+  deriving (Eq, Show)
+
+validTransferTerms : TransferTerms -> Bool
+validTransferTerms t =
+  all isUuid [t.requestId, t.originatorCustomerRef, t.beneficiaryCustomerRef, t.evidenceRef]
+    && t.amount > 0.0
+    && t.requestedAt < t.respondBefore
+    && t.respondBefore <= t.allocateBefore
+    && t.allocateBefore < t.settleBefore
+
+-- | 소문자 UUID 형식만 허용한다. 이름이나 전화번호가 참조란에 들어가는 실수를 막는다.
+isUuid : Text -> Bool
+isUuid t = case T.splitOn "-" t of
+  parts@[_, _, _, _, _] ->
+    map T.length parts == [8, 4, 4, 4, 12] && all isHex parts
+  _ -> False
+  where
+    isHex part = all (`elem` T.explode "0123456789abcdef") (T.explode part)
+
+data Assessment = Assessment with
+    side : Side
+    jurisdiction : Text
+    packId : Text
+    packVersion : Text
+    outcome : Outcome
+    findings : [RuleFinding]
+  deriving (Eq, Show)
+
+data RejectCode
+  = CounterpartyMismatch
+  | CustomerNotFound
+  | MissingInformation
+  | PolicyDeclined
+  deriving (Eq, Show)
+
+data CloseReason
+  = RejectedByBeneficiary RejectCode
+  | WithdrawnByOriginator
+  | RulesNotSatisfied
+  | RulesIndeterminate
+  | Expired
+  deriving (Eq, Show)
+
+legId : Text
+legId = "cross-border-transfer"
+
+-- | 송금 사업자가 토큰 발행자에게 요청해야 하는 자금 예약 명세.
+--
+-- 토큰 발행자도 이 내용을 보게 되므로 고객 참조, 사유, 심사 결과는 넣지 않는다.
+allocationSpecification : CorridorTerms -> TransferTerms -> AllocationSpecification
+allocationSpecification corridor terms = AllocationSpecification with
+  settlement = SettlementInfo with
+    executor = corridor.originator
+    settlementRef = Alloc.Reference with id = terms.requestId; cid = None
+    requestedAt = terms.requestedAt
+    allocateBefore = terms.allocateBefore
+    settleBefore = terms.settleBefore
+    meta = emptyMetadata
+  transferLegId = legId
+  transferLeg = TransferLeg with
+    sender = corridor.originator
+    receiver = corridor.beneficiary
+    amount = terms.amount
+    instrumentId = terms.instrumentId
+    meta = emptyMetadata
+
+-- | 양쪽 국가의 규칙을 모두 적용한다.
+assessBothSides
+  : CorridorTerms -> TransferTerms -> [Valuation] -> ProviderFacts -> ProviderFacts
+  -> Update [Assessment]
+assessBothSides corridor terms valuations originatorFacts beneficiaryFacts = do
+  fresh <- filterA (isFresh corridor.maxValuationAge) valuations
+  let input side = AssessmentInput with
+        side
+        originCountry = corridor.originCountry
+        destinationCountry = corridor.destinationCountry
+        purpose = terms.purpose
+        amount = terms.amount
+        valuations = fresh
+        originatorFacts
+        beneficiaryFacts
+  origin <- assess corridor.originRuleCid (input OriginSide)
+  destination <- assess corridor.destinationRuleCid (input DestinationSide)
+  pure [origin, destination]
+
+assess : ContractId RulePack -> AssessmentInput -> Update Assessment
+assess ruleCid input = do
+  rule <- fetch ruleCid
+  let v = view rule
+  started <- isLedgerTimeGE v.validFrom
+  notEnded <- optional (pure True) isLedgerTimeLT v.validUntil
+  let findings
+        | started && notEnded = evaluate rule input
+        | otherwise = [RuleFinding with
+            ruleId = "RULE-PACK-IN-FORCE"
+            basis = v.packId <> " " <> v.packVersion
+            outcome = Indeterminate]
+  pure Assessment with
+    side = input.side
+    jurisdiction = v.jurisdiction
+    packId = v.packId
+    packVersion = v.packVersion
+    outcome = combineOutcomes (map (.outcome) findings)
+    findings
+
+overallOutcome : [Assessment] -> Outcome
+overallOutcome assessments = combineOutcomes (map (.outcome) assessments)
+
+-- | 미래 시각이거나 너무 오래된 환산값은 쓰지 않는다.
+isFresh : RelTime -> Valuation -> Update Bool
+isFresh maxAge v = do
+  notFuture <- isLedgerTimeGE v.valuedAt
+  notStale <- isLedgerTimeLT (v.valuedAt `addRelTime` maxAge)
+  pure (notFuture && notStale && v.value >= 0.0)
+
+filterA : (a -> Update Bool) -> [a] -> Update [a]
+filterA _ [] = pure []
+filterA p (x :: xs) = do
+  keep <- p x
+  rest <- filterA p xs
+  pure (if keep then x :: rest else rest)

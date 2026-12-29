@@ -1,0 +1,105 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | 정상 처리와 국가 규칙.
+module CrossBorder.Test.Happy where
+
+import DA.Assert
+import DA.Optional (fromSome)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, days)
+import Daml.Script
+
+import Splice.Api.Token.AllocationRequestV1
+
+import CrossBorder.Rules.Api
+import CrossBorder.Rules.DemoCountry
+import CrossBorder.Test.Setup
+import CrossBorder.Transfer
+import CrossBorder.Types
+
+test_transfer_completes : Script ()
+test_transfer_completes = do
+  env <- setup
+  assessedCid <- toAssessed env
+  allocationCid <- allocateFor env
+  receiptCid <- submit env.origin $
+    exerciseCmd assessedCid AssessedTransfer_Execute with allocationCid; extraArgs = noExtra
+  balance env env.origin >>= (=== 900.0)
+  balance env env.dest >>= (=== 100.0)
+  receipt <- fromSome <$> queryContractId env.dest receiptCid
+  map (.jurisdiction) receipt.assessments === ["KR", "XA"]
+  map (.outcome) receipt.assessments === [Satisfied, Satisfied]
+
+-- | 표준 지갑이 읽는 예약 요청이 본체가 기대하는 명세와 같다.
+test_wallet_can_allocate_from_standard_request : Script ()
+test_wallet_can_allocate_from_standard_request = do
+  env <- setup
+  assessedCid <- toAssessed env
+  let requestCid = toInterfaceContractId @AllocationRequest assessedCid
+  view <- fromSome <$> queryInterfaceContractId env.origin requestCid
+  let expected = allocationSpecification env.corridor (transferOf env)
+  view.settlement === expected.settlement
+  TextMap.toList view.transferLegs === [(expected.transferLegId, expected.transferLeg)]
+
+-- | 기준 금액 미만이면 현행 규칙은 정보 전달 없이도 통과한다.
+test_korea_current_rule_below_threshold : Script ()
+test_korea_current_rule_below_threshold = do
+  env <- setup
+  let noData = confirmed with travelRuleData = FactUnknown
+  cid <- requestWith env (transferOf env) (krw env 999999.0) noData
+  _ <- approve env cid >>= assessAs env.dest >>= expectAssessed
+  pure ()
+
+test_korea_current_rule_at_threshold : Script ()
+test_korea_current_rule_at_threshold = do
+  env <- setup
+  let noData = confirmed with travelRuleData = FactDenied
+  cid <- requestWith env (transferOf env) (krw env 1000000.0) noData
+  closed <- approve env cid >>= assessAs env.origin >>= expectDeclined env
+  closed.reason === RulesNotSatisfied
+
+-- | 같은 소액 건이 개정 규칙에서는 막힌다. 본체는 그대로이고 설정값만 다르다.
+test_korea_amended_rule_covers_small_transfers : Script ()
+test_korea_amended_rule_covers_small_transfers = do
+  env <- setupAt amendmentTime amendedKorea None
+  let noData = confirmed with travelRuleData = FactDenied
+  cid <- requestWith env (transferOf env) (krw env 999999.0) noData
+  closed <- approve env cid >>= assessAs env.origin >>= expectDeclined env
+  closed.reason === RulesNotSatisfied
+
+-- | 규칙의 시행 기간이 끝나면 옛 규칙으로 통과할 수 없다.
+test_rule_past_its_validity_is_indeterminate : Script ()
+test_rule_past_its_validity_is_indeterminate = do
+  env <- setupAt (amendmentTime `addRelTime` days (-1)) currentKorea (Some amendmentTime)
+  let start = env.now `addRelTime` days 2
+      transfer = (transferOf env) with
+        requestedAt = start
+        respondBefore = start `addRelTime` days 1
+        allocateBefore = start `addRelTime` days 2
+        settleBefore = start `addRelTime` days 3
+  setTime start
+  cid <- requestWith env transfer [Valuation with currency = "KRW"; value = 1.0; valuedAt = start] confirmed
+  closed <- approve env cid >>= assessAs env.origin >>= expectDeclined env
+  closed.reason === RulesIndeterminate
+
+-- | 새 버전 협약으로 규칙을 교체해도 본체는 바뀌지 않는다.
+test_country_rule_can_be_replaced : Script ()
+test_country_rule_can_be_replaced = do
+  env <- setup
+  strictCid <- submit env.dest $ createCmd DemoRulePack with
+    publisher = env.dest
+    readers = [env.origin]
+    packVersion = "strict"
+    validFrom = env.now
+    validUntil = None
+    allowedPurposes = [GoodsPayment]
+    maxAmount = 500.0
+  let corridor = env.corridor with
+        version = 2
+        destinationRuleCid = toInterfaceContractId strictCid
+  submit env.origin $ exerciseCmd env.corridorCid Corridor_Terminate with actor = env.origin
+  proposalCid <- submit env.origin $ createCmd CorridorProposal with terms = corridor
+  corridorCid <- submit env.dest $ exerciseCmd proposalCid CorridorProposal_Accept
+  let env2 = env with corridor; corridorCid
+  closed <- request env2 >>= approve env2 >>= assessAs env.origin >>= expectDeclined env
+  closed.reason === RulesNotSatisfied

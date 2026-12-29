@@ -1,0 +1,12 @@
+{
+  "name": "cbt-connector",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test test/model.test.mjs",
+    "test:e2e": "node --test test/e2e.test.mjs"
+  }
+}

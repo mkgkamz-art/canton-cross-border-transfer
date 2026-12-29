@@ -1,0 +1,141 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | 거절, 철회, 만료.
+module CrossBorder.Test.Closed where
+
+import DA.Assert
+import DA.Optional (fromSome)
+import DA.Time (addRelTime, hours)
+import Daml.Script
+
+import Splice.Api.Token.AllocationV1
+
+import CrossBorder.Rules.Api
+import CrossBorder.Test.Setup
+import CrossBorder.Transfer
+import CrossBorder.Types
+
+test_beneficiary_rejects : Script ()
+test_beneficiary_rejects = do
+  env <- setup
+  cid <- request env
+  closedCid <- submit env.dest $
+    exerciseCmd cid TransferRequest_Reject with code = CounterpartyMismatch
+  closed <- fromSome <$> queryContractId env.origin closedCid
+  closed.reason === RejectedByBeneficiary CounterpartyMismatch
+  closed.attestedBy === [env.origin, env.dest]
+  balance env env.origin >>= (=== 1000.0)
+
+test_cannot_approve_without_confirming_counterparty : Script ()
+test_cannot_approve_without_confirming_counterparty = do
+  env <- setup
+  cid <- request env
+  mustFailWith "COUNTERPARTY_NOT_CONFIRMED" env.dest $ exerciseCmd cid TransferRequest_Approve with
+    beneficiaryFacts = confirmed with counterpartyConfirmed = FactUnknown
+
+test_korea_condition_not_met : Script ()
+test_korea_condition_not_met = do
+  env <- setup
+  cid <- requestWith env (transferOf env) (krw env 1400000.0)
+    (confirmed with businessRegistered = FactDenied)
+  closed <- approve env cid >>= assessAs env.origin >>= expectDeclined env
+  closed.reason === RulesNotSatisfied
+  map (.outcome) closed.assessments === [NotSatisfied, Satisfied]
+
+test_destination_condition_not_met : Script ()
+test_destination_condition_not_met = do
+  env <- setup
+  cid <- requestWith env ((transferOf env) with amount = 500.01) (krw env 7000000.0) confirmed
+  closed <- approve env cid >>= assessAs env.origin >>= expectDeclined env
+  closed.reason === RulesNotSatisfied
+  map (.outcome) closed.assessments === [Satisfied, NotSatisfied]
+
+test_unknown_fact_is_not_a_pass : Script ()
+test_unknown_fact_is_not_a_pass = do
+  env <- setup
+  cid <- requestWith env (transferOf env) (krw env 1400000.0)
+    (confirmed with sanctionsClear = FactUnknown)
+  closed <- approve env cid >>= assessAs env.origin >>= expectDeclined env
+  closed.reason === RulesIndeterminate
+
+test_missing_or_stale_valuation_is_indeterminate : Script ()
+test_missing_or_stale_valuation_is_indeterminate = do
+  env <- setup
+  let stale = [Valuation with
+        currency = "KRW"; value = 1.0; valuedAt = env.now `addRelTime` hours (-25)]
+  missingCid <- requestWith env (transferOf env) [] confirmed
+  missing <- approve env missingCid >>= assessAs env.origin >>= expectDeclined env
+  missing.reason === RulesIndeterminate
+  staleCid <- requestWith env (transferOf env) stale confirmed
+  old <- approve env staleCid >>= assessAs env.origin >>= expectDeclined env
+  old.reason === RulesIndeterminate
+
+test_purpose_needing_review_is_indeterminate : Script ()
+test_purpose_needing_review_is_indeterminate = do
+  env <- setup
+  cid <- requestWith env ((transferOf env) with purpose = OtherPurpose) (krw env 1400000.0) confirmed
+  closed <- approve env cid >>= assessAs env.origin >>= expectDeclined env
+  closed.reason === RulesIndeterminate
+
+test_expires_before_approval : Script ()
+test_expires_before_approval = do
+  env <- setup
+  cid <- request env
+  mustFailWith "respondBefore" env.dest $ exerciseCmd cid TransferRequest_Expire with actor = env.dest
+  afterHours env 1
+  mustFailWith "respondBefore" env.dest $
+    exerciseCmd cid TransferRequest_Approve with beneficiaryFacts = confirmed
+  closedCid <- submit env.dest $ exerciseCmd cid TransferRequest_Expire with actor = env.dest
+  closed <- fromSome <$> queryContractId env.origin closedCid
+  closed.reason === Expired
+
+test_expires_before_assessment : Script ()
+test_expires_before_assessment = do
+  env <- setup
+  cid <- request env >>= approve env
+  afterHours env 2
+  mustFailWith "allocateBefore" env.origin $ exerciseCmd cid ApprovedTransfer_Assess with actor = env.origin
+  _ <- submit env.origin $ exerciseCmd cid ApprovedTransfer_Expire with actor = env.origin
+  pure ()
+
+test_expires_after_assessment_without_allocation : Script ()
+test_expires_after_assessment_without_allocation = do
+  env <- setup
+  cid <- toAssessed env
+  afterHours env 3
+  _ <- submit env.dest $ exerciseCmd cid AssessedTransfer_Expire with
+    actor = env.dest; allocationCid = None; extraArgs = noExtra
+  pure ()
+
+-- | 예약까지 끝난 뒤 만료되면 실행할 수 없고, 묶인 자금은 송금 사업자에게 돌아간다.
+test_expires_after_allocation_and_funds_return : Script ()
+test_expires_after_allocation_and_funds_return = do
+  env <- setup
+  cid <- toAssessed env
+  allocationCid <- allocateFor env
+  balance env env.origin >>= (=== 900.0)
+  afterHours env 3
+  mustFailWith "settleBefore" env.origin $
+    exerciseCmd cid AssessedTransfer_Execute with allocationCid; extraArgs = noExtra
+  _ <- submit env.origin $ exerciseCmd cid AssessedTransfer_Expire with
+    actor = env.origin; allocationCid = Some allocationCid; extraArgs = noExtra
+  balance env env.origin >>= (=== 1000.0)
+  balance env env.dest >>= (=== 0.0)
+
+test_withdraw_returns_funds : Script ()
+test_withdraw_returns_funds = do
+  env <- setup
+  cid <- toAssessed env
+  allocationCid <- allocateFor env
+  _ <- submit env.origin $ exerciseCmd cid AssessedTransfer_Withdraw with
+    allocationCid = Some allocationCid; extraArgs = noExtra
+  balance env env.origin >>= (=== 1000.0)
+
+-- | 상대가 정리해 주지 않아도 송금 사업자는 표준 choice로 자금을 회수할 수 있다.
+test_sender_can_always_recover_allocation : Script ()
+test_sender_can_always_recover_allocation = do
+  env <- setup
+  _ <- toAssessed env
+  allocationCid <- allocateFor env
+  _ <- submit env.origin $ exerciseCmd allocationCid Allocation_Withdraw with extraArgs = noExtra
+  balance env env.origin >>= (=== 1000.0)

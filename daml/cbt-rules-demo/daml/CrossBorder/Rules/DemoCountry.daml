@@ -1,0 +1,47 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | 가상 국가 XA의 규칙. 실제 국가의 법과 무관하다.
+--
+-- 한국 규칙과 구조가 전혀 다른 규칙도 본체 수정 없이 붙는다는 것을 보여준다.
+module CrossBorder.Rules.DemoCountry where
+
+import CrossBorder.Rules.Api
+
+template DemoRulePack
+  with
+    publisher : Party
+    readers : [Party]
+    packVersion : Text
+    validFrom : Time
+    validUntil : Optional Time
+    allowedPurposes : [PurposeCode]
+    maxAmount : Decimal
+  where
+    signatory publisher
+    observer readers
+    ensure maxAmount > 0.0 && optional True (> validFrom) validUntil
+
+    interface instance RulePack for DemoRulePack where
+      view = RulePackView with
+        publisher
+        jurisdiction = "XA"
+        packId = "XA-DEMO"
+        packVersion
+        validFrom
+        validUntil
+      evaluate input =
+        let domestic = case input.side of
+              OriginSide -> input.originatorFacts
+              DestinationSide -> input.beneficiaryFacts
+            check ok = if ok then Satisfied else NotSatisfied
+        in
+        [ RuleFinding with
+            ruleId = "XA-PURPOSE"
+            basis = "XA demo purpose list"
+            outcome = check (input.purpose `elem` allowedPurposes)
+        , RuleFinding with
+            ruleId = "XA-LIMIT"
+            basis = "XA demo amount limit"
+            outcome = check (input.amount <= maxAmount)
+        , requireFacts "XA-CUSTOMER-ID" "XA demo customer check" [domestic.customerIdentified]
+        ]

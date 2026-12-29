@@ -1,0 +1,108 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | 국가별 규칙이 구현하는 공통 인터페이스.
+--
+-- 본체(cbt-core)는 이 인터페이스만 알고, 특정 국가의 규칙은 알지 못한다.
+module CrossBorder.Rules.Api where
+
+-- | 사업자가 확인한 사실. 모르면 반드시 'FactUnknown'으로 남긴다.
+data FactStatus = FactConfirmed | FactDenied | FactUnknown
+  deriving (Eq, Show)
+
+-- | 이전 사유. 개인정보가 섞이지 않도록 자유 입력을 두지 않는다.
+data PurposeCode
+  = GoodsPayment
+  | ServicePayment
+  | FamilySupport
+  | EducationExpense
+  | OwnAccountTransfer
+  | InvestmentTransfer
+  | OtherPurpose
+  deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | 이 규칙이 거래의 어느 쪽 국가를 대표해 심사하는가.
+data Side = OriginSide | DestinationSide
+  deriving (Eq, Show)
+
+-- | 한 사업자가 자기 책임으로 진술하는 사실. 근거 원문은 원장 밖에 둔다.
+data ProviderFacts = ProviderFacts with
+    customerIdentified : FactStatus
+      -- ^ 자기 고객의 신원 확인을 마쳤는가.
+    sanctionsClear : FactStatus
+      -- ^ 제재 대상 조회 결과 문제가 없는가.
+    travelRuleData : FactStatus
+      -- ^ 송금 쪽은 정보 전달을, 수취 쪽은 정보 수령을 확인했는가.
+    counterpartyConfirmed : FactStatus
+      -- ^ 상대 사업자와 거래 상대방이 맞는지 확인했는가.
+    businessRegistered : FactStatus
+      -- ^ 자국에서 이 업무에 필요한 등록을 갖췄는가.
+  deriving (Eq, Show)
+
+-- | 금액 기준을 쓰는 규칙을 위한 법정통화 환산값.
+data Valuation = Valuation with
+    currency : Text
+    value : Decimal
+    valuedAt : Time
+  deriving (Eq, Show)
+
+data AssessmentInput = AssessmentInput with
+    side : Side
+    originCountry : Text
+    destinationCountry : Text
+    purpose : PurposeCode
+    amount : Decimal
+    valuations : [Valuation]
+      -- ^ 유효 시간이 지난 환산값은 본체가 미리 제외한다.
+    originatorFacts : ProviderFacts
+    beneficiaryFacts : ProviderFacts
+  deriving (Eq, Show)
+
+data Outcome = Satisfied | NotSatisfied | Indeterminate
+  deriving (Eq, Show)
+
+data RuleFinding = RuleFinding with
+    ruleId : Text
+    outcome : Outcome
+    basis : Text
+      -- ^ 근거 조문이나 정책 이름.
+  deriving (Eq, Show)
+
+data RulePackView = RulePackView with
+    publisher : Party
+    jurisdiction : Text
+      -- ^ ISO 3166-1 alpha-2 국가 코드.
+    packId : Text
+    packVersion : Text
+    validFrom : Time
+    validUntil : Optional Time
+      -- ^ 이 시각부터는 적용하지 않는다.
+  deriving (Eq, Show)
+
+-- | 국가별 규칙 묶음.
+--
+-- 의도적으로 choice를 두지 않는다. choice를 실행하면 심사 입력이 규칙 계약의
+-- 이해관계자에게 공개될 수 있으므로, 본체가 계약을 읽어 직접 계산한다.
+interface RulePack where
+  viewtype RulePackView
+  evaluate : AssessmentInput -> [RuleFinding]
+
+-- | 여러 결과를 합친다. 하나라도 미충족이면 미충족, 판단 불가가 있으면 판단 불가다.
+-- 결과가 하나도 없으면 통과가 아니라 판단 불가다.
+combineOutcomes : [Outcome] -> Outcome
+combineOutcomes outcomes
+  | null outcomes = Indeterminate
+  | NotSatisfied `elem` outcomes = NotSatisfied
+  | Indeterminate `elem` outcomes = Indeterminate
+  | otherwise = Satisfied
+
+factOutcome : FactStatus -> Outcome
+factOutcome FactConfirmed = Satisfied
+factOutcome FactDenied = NotSatisfied
+factOutcome FactUnknown = Indeterminate
+
+-- | 모든 사실이 확인되어야 충족되는 규칙.
+requireFacts : Text -> Text -> [FactStatus] -> RuleFinding
+requireFacts ruleId basis facts = RuleFinding with
+  ruleId
+  basis
+  outcome = combineOutcomes (map factOutcome facts)

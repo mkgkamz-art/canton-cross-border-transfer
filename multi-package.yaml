@@ -1,0 +1,6 @@
+packages:
+  - ./daml/cbt-rules-api
+  - ./daml/cbt-core
+  - ./daml/cbt-rules-kr
+  - ./daml/cbt-rules-demo
+  - ./daml/cbt-tests

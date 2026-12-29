@@ -1,0 +1,327 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | 국경 간 이전 업무.
+--
+-- TransferRequest -> ApprovedTransfer -> AssessedTransfer -> TransferReceipt
+-- 중간에 끝난 건은 ClosedTransfer로 남는다.
+module CrossBorder.Transfer where
+
+import DA.Assert ((===), assertDeadlineExceeded, assertWithinDeadline)
+import DA.Foldable (forA_)
+import DA.List (dedup)
+import DA.Optional (isSome)
+import DA.TextMap qualified as TextMap
+
+import Splice.Api.Token.AllocationRequestV1
+import Splice.Api.Token.AllocationV1
+import Splice.Api.Token.HoldingV1
+import Splice.Api.Token.MetadataV1
+
+import CrossBorder.Rules.Api
+import CrossBorder.Types
+
+-- 협약 ---------------------------------------------------------------------
+
+template CorridorProposal
+  with
+    terms : CorridorTerms
+  where
+    signatory terms.originator
+    observer terms.beneficiary
+    ensure validCorridorTerms terms
+
+    choice CorridorProposal_Accept : ContractId Corridor
+      controller terms.beneficiary
+      do
+        origin <- fetch terms.originRuleCid
+        destination <- fetch terms.destinationRuleCid
+        (view origin).jurisdiction === terms.originCountry
+        (view destination).jurisdiction === terms.destinationCountry
+        create Corridor with terms
+
+    choice CorridorProposal_Reject : ()
+      controller terms.beneficiary
+      do pure ()
+
+-- | 양쪽이 서명한 협약. 규칙을 바꾸려면 새 버전의 협약을 다시 합의한다.
+template Corridor
+  with
+    terms : CorridorTerms
+  where
+    signatory terms.originator, terms.beneficiary
+    ensure validCorridorTerms terms
+
+    nonconsuming choice Corridor_RequestTransfer : ContractId TransferRequest
+      with
+        transfer : TransferTerms
+        valuations : [Valuation]
+        originatorFacts : ProviderFacts
+      controller terms.originator
+      do
+        assertMsg "INSTRUMENT_NOT_ALLOWED" (transfer.instrumentId `elem` terms.instruments)
+        assertDeadlineExceeded "requestedAt" transfer.requestedAt
+        assertWithinDeadline "respondBefore" transfer.respondBefore
+        create TransferRequest with
+          corridorCid = self
+          corridor = terms
+          transfer
+          valuations
+          originatorFacts
+
+    -- | 어느 쪽이든 협약을 끝낼 수 있다. 진행 중인 건도 더는 실행되지 않는다.
+    choice Corridor_Terminate : ()
+      with
+        actor : Party
+      controller actor
+      do assertParticipant terms actor
+
+-- 요청과 승인 ----------------------------------------------------------------
+
+template TransferRequest
+  with
+    corridorCid : ContractId Corridor
+    corridor : CorridorTerms
+    transfer : TransferTerms
+    valuations : [Valuation]
+    originatorFacts : ProviderFacts
+  where
+    signatory corridor.originator
+    observer corridor.beneficiary
+    ensure validTransferTerms transfer
+
+    -- | 수취 사업자가 상대를 확인하고 승인한다. 송금 사업자가 대신할 수 없다.
+    choice TransferRequest_Approve : ContractId ApprovedTransfer
+      with
+        beneficiaryFacts : ProviderFacts
+      controller corridor.beneficiary
+      do
+        assertWithinDeadline "respondBefore" transfer.respondBefore
+        assertMsg "COUNTERPARTY_NOT_CONFIRMED"
+          (beneficiaryFacts.counterpartyConfirmed == FactConfirmed)
+        checkCorridor corridorCid corridor
+        assertMsg "INSTRUMENT_NOT_ALLOWED" (transfer.instrumentId `elem` corridor.instruments)
+        create ApprovedTransfer with ..
+
+    choice TransferRequest_Reject : ContractId ClosedTransfer
+      with
+        code : RejectCode
+      controller corridor.beneficiary
+      do close corridor transfer [] (RejectedByBeneficiary code)
+          [corridor.originator, corridor.beneficiary]
+
+    choice TransferRequest_Withdraw : ContractId ClosedTransfer
+      controller corridor.originator
+      do close corridor transfer [] WithdrawnByOriginator [corridor.originator]
+
+    choice TransferRequest_Expire : ContractId ClosedTransfer
+      with
+        actor : Party
+      controller actor
+      do
+        assertParticipant corridor actor
+        assertDeadlineExceeded "respondBefore" transfer.respondBefore
+        close corridor transfer [] Expired (dedup [corridor.originator, actor])
+
+-- 심사 ---------------------------------------------------------------------
+
+data AssessResult
+  = Assessed (ContractId AssessedTransfer)
+  | Declined (ContractId ClosedTransfer)
+  deriving (Eq, Show)
+
+template ApprovedTransfer
+  with
+    corridorCid : ContractId Corridor
+    corridor : CorridorTerms
+    transfer : TransferTerms
+    valuations : [Valuation]
+    originatorFacts : ProviderFacts
+    beneficiaryFacts : ProviderFacts
+  where
+    signatory corridor.originator, corridor.beneficiary
+    ensure validTransferTerms transfer
+
+    -- | 양쪽 국가의 조건을 심사한다. 모두 충족해야 다음 단계로 간다.
+    choice ApprovedTransfer_Assess : AssessResult
+      with
+        actor : Party
+      controller actor
+      do
+        assertParticipant corridor actor
+        assertWithinDeadline "allocateBefore" transfer.allocateBefore
+        checkCorridor corridorCid corridor
+        assessments <- assessBothSides corridor transfer valuations originatorFacts beneficiaryFacts
+        let both = [corridor.originator, corridor.beneficiary]
+        case overallOutcome assessments of
+          Satisfied -> Assessed <$> create AssessedTransfer with ..
+          NotSatisfied -> Declined <$> close corridor transfer assessments RulesNotSatisfied both
+          Indeterminate -> Declined <$> close corridor transfer assessments RulesIndeterminate both
+
+    choice ApprovedTransfer_Withdraw : ContractId ClosedTransfer
+      controller corridor.originator
+      do close corridor transfer [] WithdrawnByOriginator
+          [corridor.originator, corridor.beneficiary]
+
+    choice ApprovedTransfer_Expire : ContractId ClosedTransfer
+      with
+        actor : Party
+      controller actor
+      do
+        assertParticipant corridor actor
+        assertDeadlineExceeded "allocateBefore" transfer.allocateBefore
+        close corridor transfer [] Expired [corridor.originator, corridor.beneficiary]
+
+-- 실행 ---------------------------------------------------------------------
+
+-- | 조건을 충족해 자금 예약과 실행을 기다리는 건.
+--
+-- CIP-0056 AllocationRequest를 구현하므로 표준 지갑이 예약 요청으로 표시할 수 있다.
+template AssessedTransfer
+  with
+    corridorCid : ContractId Corridor
+    corridor : CorridorTerms
+    transfer : TransferTerms
+    valuations : [Valuation]
+    originatorFacts : ProviderFacts
+    beneficiaryFacts : ProviderFacts
+    assessments : [Assessment]
+  where
+    signatory corridor.originator, corridor.beneficiary
+    ensure validTransferTerms transfer && overallOutcome assessments == Satisfied
+
+    -- | 재심사와 토큰 이전을 한 거래로 처리한다. 하나라도 실패하면 전부 취소된다.
+    choice AssessedTransfer_Execute : ContractId TransferReceipt
+      with
+        allocationCid : ContractId Allocation
+        extraArgs : ExtraArgs
+      controller corridor.originator
+      do
+        assertWithinDeadline "settleBefore" transfer.settleBefore
+        checkCorridor corridorCid corridor
+        final <- assessBothSides corridor transfer valuations originatorFacts beneficiaryFacts
+        assertMsg "RULES_NOT_SATISFIED_AT_EXECUTION" (overallOutcome final == Satisfied)
+        checkAllocation corridor transfer allocationCid
+        result <- exercise allocationCid Allocation_ExecuteTransfer with extraArgs
+        checkReceived corridor transfer result.receiverHoldingCids
+        create TransferReceipt with
+          corridor
+          transfer
+          originatorFacts
+          beneficiaryFacts
+          assessments = final
+
+    -- | 실행 전에 철회한다. 예약된 자금이 있으면 함께 돌려받는다.
+    choice AssessedTransfer_Withdraw : ContractId ClosedTransfer
+      with
+        allocationCid : Optional (ContractId Allocation)
+        extraArgs : ExtraArgs
+      controller corridor.originator
+      do
+        releaseAllocation corridor transfer allocationCid extraArgs
+        close corridor transfer assessments WithdrawnByOriginator
+          [corridor.originator, corridor.beneficiary]
+
+    -- | 기한이 지난 건을 정리한다. 예약된 자금이 있으면 송금 사업자에게 돌려준다.
+    choice AssessedTransfer_Expire : ContractId ClosedTransfer
+      with
+        actor : Party
+        allocationCid : Optional (ContractId Allocation)
+        extraArgs : ExtraArgs
+      controller actor
+      do
+        assertParticipant corridor actor
+        assertDeadlineExceeded "settleBefore" transfer.settleBefore
+        releaseAllocation corridor transfer allocationCid extraArgs
+        close corridor transfer assessments Expired
+          [corridor.originator, corridor.beneficiary]
+
+    interface instance AllocationRequest for AssessedTransfer where
+      view =
+        let spec = allocationSpecification corridor transfer
+        in AllocationRequestView with
+          settlement = spec.settlement
+          transferLegs = TextMap.fromList [(spec.transferLegId, spec.transferLeg)]
+          meta = emptyMetadata
+
+      allocationRequest_RejectImpl _self arg = do
+        assertMsg "NOT_ORIGINATOR" (arg.actor == corridor.originator)
+        _ <- close corridor transfer assessments WithdrawnByOriginator
+          [corridor.originator, corridor.beneficiary]
+        pure ChoiceExecutionMetadata with meta = emptyMetadata
+
+      allocationRequest_WithdrawImpl _self _arg = do
+        _ <- close corridor transfer assessments WithdrawnByOriginator
+          [corridor.originator, corridor.beneficiary]
+        pure ChoiceExecutionMetadata with meta = emptyMetadata
+
+-- 결과 기록 -----------------------------------------------------------------
+
+-- | 실제로 이전된 건의 기록. 보고 자료의 원천이다.
+template TransferReceipt
+  with
+    corridor : CorridorTerms
+    transfer : TransferTerms
+    originatorFacts : ProviderFacts
+    beneficiaryFacts : ProviderFacts
+    assessments : [Assessment]
+  where
+    signatory corridor.originator, corridor.beneficiary
+
+-- | 이전 없이 끝난 건의 기록. attestedBy에 있는 당사자만 이 내용을 보증한다.
+template ClosedTransfer
+  with
+    corridor : CorridorTerms
+    transfer : TransferTerms
+    assessments : [Assessment]
+    reason : CloseReason
+    attestedBy : [Party]
+  where
+    signatory attestedBy
+    observer corridor.originator, corridor.beneficiary
+    ensure not (null attestedBy)
+
+-- 내부 검증 -----------------------------------------------------------------
+
+close : CorridorTerms -> TransferTerms -> [Assessment] -> CloseReason -> [Party]
+  -> Update (ContractId ClosedTransfer)
+close corridor transfer assessments reason attestedBy = create ClosedTransfer with ..
+
+assertParticipant : CorridorTerms -> Party -> Update ()
+assertParticipant corridor actor =
+  assertMsg "NOT_A_PARTICIPANT" (actor `elem` [corridor.originator, corridor.beneficiary])
+
+-- | 협약이 아직 유효하고, 요청에 적힌 조건이 실제 협약과 같은지 확인한다.
+checkCorridor : ContractId Corridor -> CorridorTerms -> Update ()
+checkCorridor corridorCid expected = do
+  current <- fetch corridorCid
+  assertMsg "CORRIDOR_MISMATCH" (current.terms == expected)
+
+-- | 예약이 요청과 정확히 같고, 토큰 발행자가 실제로 서명했는지 확인한다.
+-- 서명을 보지 않으면 발행자 이름만 흉내 낸 가짜 토큰으로 이전한 것처럼 꾸밀 수 있다.
+checkAllocation : CorridorTerms -> TransferTerms -> ContractId Allocation -> Update ()
+checkAllocation corridor transfer allocationCid = do
+  allocation <- fetch allocationCid
+  assertMsg "ALLOCATION_MISMATCH"
+    ((view allocation).allocation == allocationSpecification corridor transfer)
+  assertMsg "ALLOCATION_NOT_SIGNED_BY_ADMIN"
+    (transfer.instrumentId.admin `elem` signatory allocation)
+
+checkReceived : CorridorTerms -> TransferTerms -> [ContractId Holding] -> Update ()
+checkReceived corridor transfer holdingCids = do
+  assertMsg "DUPLICATE_HOLDING" (dedup holdingCids == holdingCids)
+  holdings <- mapA fetch holdingCids
+  forA_ holdings $ \h -> do
+    let v = view h
+    assertMsg "HOLDING_WRONG_OWNER" (v.owner == corridor.beneficiary)
+    assertMsg "HOLDING_WRONG_INSTRUMENT" (v.instrumentId == transfer.instrumentId)
+    assertMsg "HOLDING_LOCKED" (not (isSome v.lock))
+    assertMsg "HOLDING_NOT_SIGNED_BY_ADMIN" (transfer.instrumentId.admin `elem` signatory h)
+  assertMsg "RECEIVED_AMOUNT_MISMATCH"
+    (sum (map (\h -> (view h).amount) holdings) == transfer.amount)
+
+releaseAllocation
+  : CorridorTerms -> TransferTerms -> Optional (ContractId Allocation) -> ExtraArgs -> Update ()
+releaseAllocation corridor transfer allocationCid extraArgs =
+  forA_ allocationCid $ \cid -> do
+    checkAllocation corridor transfer cid
+    exercise cid Allocation_Cancel with extraArgs
